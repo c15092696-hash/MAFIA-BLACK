@@ -1,0 +1,256 @@
+
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAFIA BLACK VOICE</title>
+<style>
+*{box-sizing:border-box}
+body{
+  margin:0;
+  background:#090b10;
+  color:white;
+  font-family:Arial,sans-serif;
+  padding:20px;
+}
+.app{
+  max-width:430px;
+  margin:35px auto;
+  background:#141923;
+  border:1px solid #293344;
+  border-radius:20px;
+  padding:20px;
+}
+h2{text-align:center;letter-spacing:2px}
+.sub{text-align:center;color:#9ca9bb;font-size:13px}
+input,button{
+  width:100%;
+  padding:14px;
+  margin-top:12px;
+  border-radius:10px;
+  border:1px solid #344157;
+  font-size:15px;
+}
+input{background:#0c111a;color:white}
+button{
+  background:#1764d1;
+  color:white;
+  border:0;
+  font-weight:bold;
+}
+button:disabled{opacity:.4}
+.status{text-align:center;color:#a8b6c9;margin:15px 0}
+.voice{
+  background:#202a39;
+  border-radius:12px;
+  padding:12px;
+  margin-top:12px;
+}
+.voice small{color:#b6c3d4}
+audio{width:100%;margin-top:10px}
+#messages{margin-top:18px}
+</style>
+</head>
+<body>
+<div class="app">
+  <h2>MAFIA BLACK</h2>
+  <p class="sub">VOICE MESSENGER</p>
+
+  <input id="name" maxlength="25"
+    placeholder="اسم العضو">
+
+  <input id="room" maxlength="12"
+    placeholder="رمز الغرفة مثل BLACK01">
+
+  <button id="join">دخول الغرفة</button>
+
+  <div class="status" id="status">غير متصل</div>
+
+  <button id="record" disabled>🎙️ بدء التسجيل</button>
+  <button id="send" disabled>إرسال التسجيل</button>
+  <button id="cancel" disabled>إلغاء التسجيل</button>
+
+  <div id="messages"></div>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const socket = io();
+
+const nameInput = document.getElementById("name");
+const roomInput = document.getElementById("room");
+const joinButton = document.getElementById("join");
+const recordButton = document.getElementById("record");
+const sendButton = document.getElementById("send");
+const cancelButton = document.getElementById("cancel");
+const statusBox = document.getElementById("status");
+const messages = document.getElementById("messages");
+
+let recorder = null;
+let stream = null;
+let chunks = [];
+let audioBlob = null;
+let recording = false;
+
+function status(text){
+  statusBox.textContent = text;
+}
+
+function clearMessages(){
+  messages.replaceChildren();
+}
+
+function showVoice(message){
+  const card = document.createElement("div");
+  card.className = "voice";
+
+  const title = document.createElement("strong");
+  title.textContent = message.name;
+
+  const player = document.createElement("audio");
+  player.controls = true;
+  player.src = message.audio;
+
+  card.append(title, player);
+  messages.appendChild(card);
+}
+
+joinButton.onclick = () => {
+  const room = roomInput.value.trim().toUpperCase();
+
+  if(!room){
+    status("اكتب رمز الغرفة");
+    return;
+  }
+
+  socket.emit("join-room", room);
+  status("جاري الاتصال...");
+};
+
+socket.on("connect", () => {
+  status("متصل بالخادم");
+});
+
+socket.on("joined", data => {
+  clearMessages();
+
+  data.messages.forEach(showVoice);
+
+  recordButton.disabled = false;
+  status("دخلت الغرفة: " + data.room);
+});
+
+socket.on("new-voice", showVoice);
+
+socket.on("voice-deleted", id => {
+  status("تم حذف رسالة من الجلسة");
+});
+
+socket.on("error-message", text => status(text));
+
+recordButton.onclick = async () => {
+  if(recording){
+    recorder.stop();
+    return;
+  }
+
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio:true
+    });
+
+    chunks = [];
+
+    const types = [
+      "audio/webm;codecs=opus",
+      "audio/webm",
+      "audio/mp4"
+    ];
+
+    const mime = types.find(type =>
+      MediaRecorder.isTypeSupported(type)
+    );
+
+    recorder = new MediaRecorder(
+      stream,
+      mime ? {mimeType:mime} : {}
+    );
+
+    recorder.ondataavailable = event => {
+      if(event.data.size > 0) chunks.push(event.data);
+    };
+
+    recorder.onstop = () => {
+      audioBlob = new Blob(chunks, {
+        type: recorder.mimeType || "audio/webm"
+      });
+
+      stream.getTracks().forEach(track => track.stop());
+      stream = null;
+
+      recording = false;
+      recordButton.textContent = "🎙️ بدء التسجيل";
+      sendButton.disabled = audioBlob.size > 1024 * 1024;
+      cancelButton.disabled = false;
+
+      if(audioBlob.size > 1024 * 1024){
+        status("التسجيل كبير جداً، حاول تسجيل مدة أقصر");
+      }else{
+        status("التسجيل جاهز للإرسال");
+      }
+    };
+
+    recorder.start();
+    recording = true;
+    recordButton.textContent = "إيقاف التسجيل";
+    sendButton.disabled = true;
+    cancelButton.disabled = true;
+    status("جاري التسجيل...");
+  }catch(error){
+    status("تعذر الوصول للمايك: " + error.message);
+  }
+};
+
+sendButton.onclick = async () => {
+  if(!audioBlob || !socket.connected) return;
+
+  status("جاري إرسال الصوت...");
+
+  const reader = new FileReader();
+
+  reader.onloadend = () => {
+    socket.emit("send-voice", {
+      name: nameInput.value.trim() || "عضو",
+      audio: reader.result
+    });
+
+    audioBlob = null;
+    sendButton.disabled = true;
+    cancelButton.disabled = true;
+    status("تم إرسال الرسالة");
+  };
+
+  reader.readAsDataURL(audioBlob);
+};
+
+cancelButton.onclick = () => {
+  if(recording && recorder){
+    recorder.stop();
+  }
+
+  audioBlob = null;
+  chunks = [];
+  sendButton.disabled = true;
+  cancelButton.disabled = true;
+  status("تم إلغاء التسجيل");
+};
+
+window.addEventListener("beforeunload", () => {
+  if(stream){
+    stream.getTracks().forEach(track => track.stop());
+  }
+});
+</script>
+</body>
+</html>
