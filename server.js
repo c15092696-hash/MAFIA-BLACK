@@ -1,21 +1,33 @@
 
 const express = require("express");
 const http = require("http");
+const crypto = require("crypto");
 const { Server } = require("socket.io");
+const WebSocket = require("ws");
 
 const app = express();
 const server = http.createServer(app);
 
 const io = new Server(server, {
   maxHttpBufferSize: 2 * 1024 * 1024,
-  cors: {
-    origin: "*"
-  }
+  cors: { origin: "*" }
 });
 
-app.use(express.static("public"));
+const wss = new WebSocket.Server({
+  noServer: true,
+  maxPayload: 2 * 1024 * 1024
+});
 
 const rooms = new Map();
+const MAX_MESSAGES = 100;
+const MAX_TEXT_LENGTH = 1000;
+const MAX_AUDIO_LENGTH = 1400000;
+
+function cleanName(value) {
+  return String(value || "عضو")
+    .trim()
+    .slice(0, 25) || "عضو";
+}
 
 function getRoom(code) {
   if (!rooms.has(code)) {
@@ -24,124 +36,337 @@ function getRoom(code) {
       messages: new Map()
     });
   }
+
   return rooms.get(code);
 }
 
-function removeMember(socket) {
-  const code = socket.data.room;
-  if (!code) return;
-
-  const room = rooms.get(code);
-  if (!room) return;
-
-  room.members.delete(socket.id);
-
-  for (const [id, message] of room.messages) {
-    if (message.owner === socket.id) {
-      room.messages.delete(id);
-      io.to(code).emit("voice-deleted", id);
-    }
-  }
-
-  socket.leave(code);
-  socket.data.room = null;
-
-  io.to(code).emit("members", room.members.size);
-
-  if (room.members.size === 0) {
-    rooms.delete(code);
+function sendTo(client, event, data) {
+  try {
+    client.send(event, data);
+  } catch (error) {
+    console.error("Send error:", error.message);
   }
 }
 
-io.on("connection", socket => {
+function broadcast(code, event, data) {
+  const room = rooms.get(code);
+  if (!room) return;
 
-  socket.on("join-room", rawCode => {
-    const code = String(rawCode || "")
-      .trim()
-      .toUpperCase();
+  for (const member of room.members.values()) {
+    sendTo(member, event, data);
+  }
+}
 
-    if (!/^[A-Z0-9]{4,12}$/.test(code)) {
-      socket.emit("error-message", "رمز الغرفة غير صحيح");
-      return;
+function memberList(room) {
+  return Array.from(room.members.values()).map(member => ({
+    id: member.id,
+    name: member.name
+  }));
+}
+
+function updateMembers(code) {
+  const room = rooms.get(code);
+  if (!room) return;
+
+  broadcast(code, "members", room.members.size);
+  broadcast(code, "member-list", memberList(room));
+}
+
+function removeMember(client) {
+  const code = client.room;
+  if (!code) return;
+
+  const room = rooms.get(code);
+
+  client.room = null;
+
+  if (!room) return;
+
+  room.members.delete(client.id);
+
+  for (const [id, message] of room.messages) {
+    if (message.owner === client.id) {
+      room.messages.delete(id);
+
+      const event = message.type === "voice"
+        ? "voice-deleted"
+        : "message-deleted";
+
+      broadcast(code, event, id);
     }
+  }
 
-    removeMember(socket);
+  if (room.members.size === 0) {
+    rooms.delete(code);
+    return;
+  }
 
-    const room = getRoom(code);
+  updateMembers(code);
+}
 
-    room.members.set(socket.id, {
-      name: "عضو"
-    });
+function joinRoom(client, rawData) {
+  const data = typeof rawData === "object" && rawData !== null
+    ? rawData
+    : { code: rawData };
 
-    socket.data.room = code;
-    socket.join(code);
+  const code = String(data.code || "")
+    .trim()
+    .toUpperCase();
 
-    socket.emit("joined", {
-      room: code,
-      messages: Array.from(room.messages.values())
-    });
+  if (!/^[A-Z0-9]{4,12}$/.test(code)) {
+    sendTo(client, "error-message", "رمز الغرفة غير صحيح");
+    return;
+  }
 
-    io.to(code).emit("members", room.members.size);
+  removeMember(client);
+
+  client.name = cleanName(data.name);
+
+  const room = getRoom(code);
+
+  client.room = code;
+  room.members.set(client.id, client);
+
+  sendTo(client, "joined", {
+    room: code,
+    name: client.name,
+    members: room.members.size,
+    memberList: memberList(room),
+    messages: Array.from(room.messages.values())
   });
 
-  socket.on("send-text", rawText => {
-    const code = socket.data.room;
-    const room = rooms.get(code);
+  updateMembers(code);
+}
 
-    if (!room) return;
+function sendText(client, rawText) {
+  const room = rooms.get(client.room);
+  if (!room) return;
 
-    const text = String(rawText || "").trim();
+  const text = String(
+    typeof rawText === "object" && rawText !== null
+      ? rawText.text || ""
+      : rawText || ""
+  ).trim();
 
-    if (!text || text.length > 1000) return;
+  if (!text || text.length > MAX_TEXT_LENGTH) return;
 
-    const message = {
-      id: `${Date.now()}-${Math.random()}`,
-      owner: socket.id,
-      type: "text",
-      text,
-      time: Date.now()
-    };
+  const message = {
+    id: crypto.randomUUID(),
+    owner: client.id,
+    name: client.name,
+    type: "text",
+    text,
+    time: Date.now()
+  };
 
-    room.messages.set(message.id, message);
+  room.messages.set(message.id, message);
 
-    io.to(code).emit("new-message", message);
+  while (room.messages.size > MAX_MESSAGES) {
+    const oldestId = room.messages.keys().next().value;
+    room.messages.delete(oldestId);
+    broadcast(client.room, "message-deleted", oldestId);
+  }
+
+  broadcast(client.room, "new-message", message);
+}
+
+function sendVoice(client, data) {
+  const room = rooms.get(client.room);
+  if (!room || !data || typeof data.audio !== "string") return;
+
+  if (
+    data.audio.length < 20 ||
+    data.audio.length > MAX_AUDIO_LENGTH
+  ) {
+    sendTo(client, "error-message", "حجم التسجيل غير مقبول");
+    return;
+  }
+
+  const message = {
+    id: crypto.randomUUID(),
+    owner: client.id,
+    name: client.name,
+    type: "voice",
+    audio: data.audio,
+    mimeType: String(data.mimeType || "audio/webm").slice(0, 60),
+    time: Date.now()
+  };
+
+  room.messages.set(message.id, message);
+
+  while (room.messages.size > MAX_MESSAGES) {
+    const oldestId = room.messages.keys().next().value;
+    room.messages.delete(oldestId);
+    broadcast(client.room, "voice-deleted", oldestId);
+  }
+
+  broadcast(client.room, "new-voice", message);
+}
+
+function handleEvent(client, event, data) {
+  switch (event) {
+    case "join-room":
+      joinRoom(client, data);
+      break;
+
+    case "send-text":
+      sendText(client, data);
+      break;
+
+    case "send-voice":
+      sendVoice(client, data);
+      break;
+
+    case "leave-room":
+      removeMember(client);
+      sendTo(client, "left-room", true);
+      break;
+
+    case "set-name":
+      if (client.room) {
+        const room = rooms.get(client.room);
+        if (!room) return;
+
+        client.name = cleanName(data);
+        room.members.set(client.id, client);
+        updateMembers(client.room);
+      }
+      break;
+
+    case "ping":
+      sendTo(client, "pong", Date.now());
+      break;
+  }
+}
+
+/* Socket.IO connection */
+
+io.on("connection", socket => {
+  const client = {
+    id: socket.id,
+    name: "عضو",
+    room: null,
+    send: (event, data) => socket.emit(event, data)
+  };
+
+  socket.on("join-room", data => {
+    handleEvent(client, "join-room", data);
+  });
+
+  socket.on("send-text", data => {
+    handleEvent(client, "send-text", data);
   });
 
   socket.on("send-voice", data => {
-    const code = socket.data.room;
-    const room = rooms.get(code);
+    handleEvent(client, "send-voice", data);
+  });
 
-    if (!room || !data) return;
-    if (typeof data.audio !== "string") return;
-    if (data.audio.length < 20 ||
-        data.audio.length > 1400000) return;
+  socket.on("leave-room", () => {
+    handleEvent(client, "leave-room");
+  });
 
-    const message = {
-      id: `${Date.now()}-${Math.random()}`,
-      owner: socket.id,
-      type: "voice",
-      audio: data.audio,
-      time: Date.now()
-    };
-
-    room.messages.set(message.id, message);
-    io.to(code).emit("new-voice", message);
+  socket.on("set-name", name => {
+    handleEvent(client, "set-name", name);
   });
 
   socket.on("disconnect", () => {
-    removeMember(socket);
+    removeMember(client);
   });
 });
+
+/* Direct WebSocket connection for Roblox */
+
+server.on("upgrade", (request, socket, head) => {
+  let pathname;
+
+  try {
+    pathname = new URL(
+      request.url,
+      "http://localhost"
+    ).pathname;
+  } catch {
+    socket.destroy();
+    return;
+  }
+
+  if (pathname !== "/delta") {
+    socket.destroy();
+    return;
+  }
+
+  wss.handleUpgrade(request, socket, head, ws => {
+    wss.emit("connection", ws, request);
+  });
+});
+
+wss.on("connection", ws => {
+  const client = {
+    id: crypto.randomUUID(),
+    name: "عضو",
+    room: null,
+    send: (event, data) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          event,
+          data
+        }));
+      }
+    }
+  };
+
+  ws.on("message", raw => {
+    try {
+      const packet = JSON.parse(raw.toString());
+
+      if (
+        !packet ||
+        typeof packet.event !== "string"
+      ) {
+        return;
+      }
+
+      handleEvent(client, packet.event, packet.data);
+    } catch (error) {
+      sendTo(client, "error-message", "صيغة الرسالة غير صحيحة");
+    }
+  });
+
+  ws.on("close", () => {
+    removeMember(client);
+  });
+
+  ws.on("error", error => {
+    console.error("WebSocket error:", error.message);
+    removeMember(client);
+  });
+
+  sendTo(client, "server-ready", {
+    service: "MAFIA BLACK VOICE",
+    version: "2.0"
+  });
+});
+
+/* Status */
 
 app.get("/status", (req, res) => {
   res.json({
     status: "online",
-    service: "MAFIA BLACK VOICE"
+    service: "MAFIA BLACK VOICE",
+    version: "2.0",
+    rooms: rooms.size
   });
 });
+
+app.get("/", (req, res) => {
+  res.send("MAFIA BLACK VOICE SERVER ONLINE");
+});
+
+/* Start */
 
 const PORT = Number(process.env.PORT) || 5000;
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log("MAFIA BLACK VOICE started on port " + PORT);
+  console.log(
+    "MAFIA BLACK VOICE started on port " + PORT
+  );
 });
